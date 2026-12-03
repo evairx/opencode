@@ -1527,8 +1527,9 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
   return { [key]: normalized }
 }
 
-export function maxOutputTokens(model: Provider.Model, outputTokenMax = OUTPUT_TOKEN_MAX): number {
-  return Math.min(model.limit.output, outputTokenMax) || outputTokenMax
+export function maxOutputTokens(model: Provider.Model, outputTokenMax?: number): number {
+  const maximum = outputTokenMax ?? (model.providerID === "anthropic" ? model.limit.output : OUTPUT_TOKEN_MAX)
+  return Math.min(model.limit.output, maximum) || maximum
 }
 
 type JsonRecord = Record<string, unknown>

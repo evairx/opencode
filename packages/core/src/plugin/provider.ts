@@ -1,5 +1,4 @@
 import { AlibabaPlugin } from "./provider/alibaba"
-import { AntigravityPlugin } from "./provider/antigravity"
 import { CodexPlugin } from "./provider/codex"
 import { ClaudePlugin } from "./provider/claude"
 import { CommandCodePlugin } from "./provider/commandcode"
@@ -36,11 +35,9 @@ import { XAIPlugin } from "./provider/xai"
 import { ZenmuxPlugin } from "./provider/zenmux"
 import type { PluginInternal } from "./internal"
 import type { Scope } from "effect"
-import { Flag } from "../flag/flag"
 
 export const ProviderPlugins: PluginInternal.Plugin<PluginInternal.Requirements | Scope.Scope>[] = [
   AlibabaPlugin,
-  ...(Flag.OPENCODE_DISABLE_ANTIGRAVITY ? [] : [AntigravityPlugin]),
   CodexPlugin,
   ClaudePlugin,
   CommandCodePlugin,

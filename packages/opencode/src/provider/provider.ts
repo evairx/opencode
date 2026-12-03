@@ -8,7 +8,6 @@ import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Plugin } from "../plugin"
-import { Flag } from "@opencode-ai/core/flag/flag"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { type LanguageModelV3 } from "@ai-sdk/provider"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -48,8 +47,52 @@ import {
   refreshClaudeModels,
   readStoredClaudeAuth,
 } from "@opencode-ai/core/claude"
+import {
+  ANTHROPIC_API_VERSION,
+  ANTHROPIC_BASE_URL,
+  getAnthropicModels,
+} from "@opencode-ai/core/anthropic"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
+const ANTHROPIC_DEFAULT_CONTEXT = 265_000
+
+function anthropicContextLimit(modelID: string) {
+  return modelID === "claude-haiku-5-5" ? 100_000 : ANTHROPIC_DEFAULT_CONTEXT
+}
+
+async function anthropicFetch(input: RequestInfo | URL, init?: RequestInit) {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+  if (!url.endsWith("/v1/messages") || typeof init?.body !== "string") return fetch(input, init)
+
+  const body = JSON.parse(init.body) as Record<string, unknown>
+  const modelID = typeof body.model === "string" ? body.model : ""
+  const countBody = { ...body }
+  delete countBody.max_tokens
+  delete countBody.stream
+  delete countBody.temperature
+  delete countBody.top_p
+  delete countBody.top_k
+  delete countBody.stop_sequences
+  delete countBody.thinking
+  delete countBody.output_config
+  const count = await fetch(`${url}/count_tokens`, {
+    method: "POST",
+    headers: new Headers(init.headers),
+    body: JSON.stringify(countBody),
+  })
+  if (!count.ok) {
+    const error = (await count.json().catch(() => undefined)) as { error?: { message?: string } } | undefined
+    throw new Error(`${count.status}: ${error?.error?.message ?? "Anthropic token count failed"}`)
+  }
+
+  const result = (await count.json()) as { input_tokens?: number }
+  const inputTokens = result.input_tokens ?? 0
+  const limit = anthropicContextLimit(modelID)
+  if (inputTokens > limit) {
+    throw new Error(`Anthropic input has ${inputTokens} tokens (maximum ${limit}).`)
+  }
+  return fetch(input, init)
+}
 
 function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (typeof ms !== "number" || ms <= 0) return res
@@ -154,10 +197,6 @@ const BUNDLED_PROVIDERS: Record<string, () => Promise<(opts: any) => BundledSDK>
   "@ai-sdk/github-copilot": () =>
     import("@opencode-ai/core/github-copilot/copilot-provider").then((m) => m.createOpenaiCompatible),
   "venice-ai-sdk-provider": () => import("venice-ai-sdk-provider").then((m) => m.createVenice),
-  "opencode-antigravity": () =>
-    import("@opencode-ai/core/antigravity").then((m) => (opts: Record<string, unknown>) => ({
-      languageModel: (modelID: string) => m.createLanguageModel(modelID, opts),
-    })),
   "opencode-claude": () =>
     import("@opencode-ai/core/claude").then((m) => (opts: Record<string, unknown>) => ({
       languageModel: (modelID: string) => m.createClaudeLanguageModel(modelID, opts),
@@ -198,15 +237,6 @@ function selectBedrockMantleLanguageModel(sdk: BundledSDK, modelID: string) {
 
 function custom(dep: CustomDep): Record<string, CustomLoader> {
   return {
-    antigravity: () =>
-      Effect.succeed({
-        // The account session lives in agy's system keyring; it is created by
-        // the OAuth code flow rather than by an HTTP API key.
-        autoload: true,
-        async getModel(sdk: BundledSDK, modelID: string) {
-          return sdk.languageModel(modelID)
-        },
-      }),
     commandcode: Effect.fnUntraced(function* (input: Info) {
       const env = yield* dep.env()
       const auth = yield* dep.auth(input.id)
@@ -216,8 +246,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         (typeof input.options?.apiKey === "string" ? input.options.apiKey : undefined)
 
       return {
-        // Keep the catalog visible in /connect before the first key is saved,
-        // just like Antigravity. The request itself still requires a token.
+        // Keep the catalog visible in /connect before the first key is saved.
         autoload: true,
         options: {
           baseURL: COMMANDCODE_BASE_URL,
@@ -256,7 +285,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
     }),
     claude: () =>
       Effect.succeed({
-        // Auth lives in Claude Code CLI keyring or credentials file, just like Antigravity.
+        // Auth lives in Claude Code CLI keyring or credentials file.
         autoload: true,
         async getModel(sdk: BundledSDK, modelID: string) {
           return sdk.languageModel(modelID)
@@ -272,7 +301,9 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         options: {
           headers: {
             "anthropic-beta": "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
+            "anthropic-version": ANTHROPIC_API_VERSION,
           },
+          fetch: anthropicFetch,
         },
       }),
     opencode: Effect.fnUntraced(function* (input: Info) {
@@ -1439,143 +1470,6 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
   }
 }
 
-const ANTIGRAVITY_VARIANTS = {
-  low: { effort: "low" },
-  medium: { effort: "medium" },
-  high: { effort: "high" },
-} satisfies Record<string, { effort: "low" | "medium" | "high" }>
-
-const ANTIGRAVITY_PRO_VARIANTS = {
-  low: { effort: "low" },
-  high: { effort: "high" },
-} satisfies Record<string, { effort: "low" | "medium" | "high" }>
-
-const ANTIGRAVITY_GPT_OSS_VARIANTS = {
-  medium: { effort: "medium" },
-} satisfies Record<string, { effort: "low" | "medium" | "high" }>
-
-const ANTIGRAVITY_GEMINI_CONTEXT = 1_000_000
-const ANTIGRAVITY_CLAUDE_CONTEXT = 250_000
-const ANTIGRAVITY_GPT_OSS_CONTEXT = 131_072
-
-function antigravityProvider(): Info {
-  const providerID = ProviderV2.ID.make("antigravity")
-  // Reasoning effort is switched through model variants, which the adapter
-  // folds back into the `agy --model <id>-<effort>` spawn. Models without
-  // variants (Claude) use their ID verbatim.
-  const model = (input: {
-    id: string
-    name: string
-    family?: string
-    context: number
-    effort?: "low" | "medium" | "high"
-    variants: Record<string, { effort: "low" | "medium" | "high" }> | undefined
-    cost: Model["cost"]
-  }): Model => ({
-    id: ModelV2.ID.make(input.id),
-    providerID,
-    name: input.name,
-    family: input.family,
-    api: { id: input.id, npm: "opencode-antigravity", url: "" },
-    status: "active",
-    headers: {},
-    options: input.effort ? { effort: input.effort } : {},
-    // The CLI reports runtime token usage. Keep these rates in the fallback
-    // catalog too, because it is used when the plugin catalog is unavailable.
-    cost: input.cost,
-    limit: { context: input.context, input: input.context, output: 65_536 },
-    capabilities: {
-      temperature: false,
-      reasoning: true,
-      attachment: false,
-      toolcall: false,
-      input: { text: true, audio: false, image: false, video: false, pdf: false },
-      output: { text: true, audio: false, image: false, video: false, pdf: false },
-      interleaved: false,
-    },
-    release_date: "",
-    // Omit the key entirely for variantless models: an explicit `undefined`
-    // fails `Schema.Record` decoding and would drop the model in toPublicInfo.
-    ...(input.variants ? { variants: input.variants } : {}),
-  })
-  const models: Record<string, Model> = {
-    "gemini-3.8-flash": model({
-      id: "gemini-3.8-flash",
-      name: "Gemini 3.8 Flash",
-      family: "gemini-flash",
-      context: ANTIGRAVITY_GEMINI_CONTEXT,
-      effort: "low",
-      variants: ANTIGRAVITY_VARIANTS,
-      cost: { input: 0.75, output: 3.75, cache: { read: 0, write: 0 } },
-    }),
-    "gemini-3.7-flash": model({
-      id: "gemini-3.7-flash",
-      name: "Gemini 3.7 Flash",
-      family: "gemini-flash",
-      context: ANTIGRAVITY_GEMINI_CONTEXT,
-      effort: "low",
-      variants: ANTIGRAVITY_VARIANTS,
-      cost: { input: 0.75, output: 3.75, cache: { read: 0, write: 0 } },
-    }),
-    "gemini-3.6-flash": model({
-      id: "gemini-3.6-flash",
-      name: "Gemini 3.6 Flash",
-      family: "gemini-flash",
-      context: ANTIGRAVITY_GEMINI_CONTEXT,
-      effort: "low",
-      variants: ANTIGRAVITY_VARIANTS,
-      cost: { input: 0.75, output: 3.75, cache: { read: 0, write: 0 } },
-    }),
-    "gemini-3.1-pro": model({
-      id: "gemini-3.1-pro",
-      name: "Gemini 3.1 Pro",
-      family: "gemini-pro",
-      context: ANTIGRAVITY_GEMINI_CONTEXT,
-      effort: "low",
-      variants: ANTIGRAVITY_PRO_VARIANTS,
-      cost: {
-        input: 2,
-        output: 12,
-        cache: { read: 0, write: 0 },
-        experimentalOver200K: { input: 4, output: 18, cache: { read: 0, write: 0 } },
-      },
-    }),
-    "claude-sonnet-4-6": model({
-      id: "claude-sonnet-4-6",
-      name: "Claude Sonnet 4.6",
-      family: "claude",
-      context: ANTIGRAVITY_CLAUDE_CONTEXT,
-      variants: undefined,
-      cost: { input: 3, output: 15, cache: { read: 0, write: 0 } },
-    }),
-    "claude-opus-4-6-thinking": model({
-      id: "claude-opus-4-6-thinking",
-      name: "Claude Opus 4.6",
-      family: "claude",
-      context: ANTIGRAVITY_CLAUDE_CONTEXT,
-      variants: undefined,
-      cost: { input: 5, output: 25, cache: { read: 0, write: 0 } },
-    }),
-    "gpt-oss-120b-medium": model({
-      id: "gpt-oss-120b-medium",
-      name: "GPT-OSS 120B",
-      family: "gpt-oss",
-      context: ANTIGRAVITY_GPT_OSS_CONTEXT,
-      effort: "medium",
-      variants: ANTIGRAVITY_GPT_OSS_VARIANTS,
-      cost: { input: 0.15, output: 0.6, cache: { read: 0, write: 0 } },
-    }),
-  }
-  return {
-    id: providerID,
-    name: "Antigravity",
-    source: "custom",
-    env: [],
-    options: {},
-    models,
-  }
-}
-
 function toCommandCodeModel(input: CommandCodeModelDefinition): Model {
   const providerID = ProviderV2.ID.make("commandcode")
   return {
@@ -1730,6 +1624,61 @@ function claudeProvider(): Info {
   }
 }
 
+function toAnthropicModel(def: ReturnType<typeof getAnthropicModels>[number]): Model {
+  const providerID = ProviderV2.ID.make("anthropic")
+  return {
+    id: ModelV2.ID.make(def.id),
+    providerID,
+    name: def.name,
+    family: def.family,
+    api: { id: def.id, npm: "@ai-sdk/anthropic", url: ANTHROPIC_BASE_URL },
+    status: "active",
+    headers: {
+      "anthropic-beta": "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
+      "anthropic-version": ANTHROPIC_API_VERSION,
+    },
+    options: { thinking: { type: "adaptive" }, effort: "high" },
+    cost: {
+      input: def.price.input,
+      output: def.price.output,
+      cache: { read: 0, write: 0 },
+    },
+    limit: { context: def.context, input: def.input, output: def.output },
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      attachment: true,
+      toolcall: true,
+      input: { text: true, audio: false, image: true, video: false, pdf: true },
+      output: { text: true, audio: false, image: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    release_date: "",
+    variants: Object.fromEntries(
+      def.variants.map((effort) => [effort, { thinking: { type: "adaptive" }, effort }]),
+    ),
+  }
+}
+
+function anthropicProvider(): Info {
+  const providerID = ProviderV2.ID.make("anthropic")
+  return {
+    id: providerID,
+    name: "Anthropic",
+    source: "custom",
+    env: ["ANTHROPIC_API_KEY"],
+    options: {
+      baseURL: ANTHROPIC_BASE_URL,
+      headers: {
+        "anthropic-beta": "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
+        "anthropic-version": ANTHROPIC_API_VERSION,
+      },
+      fetch: anthropicFetch,
+    },
+    models: Object.fromEntries(getAnthropicModels().map((def) => [def.id, toAnthropicModel(def)])),
+  }
+}
+
 function modeOptions(model: Model, body: Record<string, unknown> | undefined) {
   if (!body) return model.options
   const options = Object.fromEntries(
@@ -1787,10 +1736,8 @@ const layer = Layer.effect(
         const cfg = yield* config.get()
         const modelsDev = yield* modelsDevSvc.get()
         const catalog = mapValues(modelsDev, fromModelsDevProvider)
-        if (!Flag.OPENCODE_DISABLE_ANTIGRAVITY) {
-          const antigravity = antigravityProvider()
-          catalog[antigravity.id] = antigravity
-        }
+        const anthropic = anthropicProvider()
+        catalog[anthropic.id] = anthropic
         const commandcode = commandcodeProvider()
         catalog[commandcode.id] = commandcode
         const codex = codexProvider()
